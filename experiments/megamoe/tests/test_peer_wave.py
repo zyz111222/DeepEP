@@ -763,7 +763,7 @@ def test_recapture_keeps_evicted_graph_alive_without_reusing_pinned_workspace(ba
     assert b._plan in b._graph_plans.values()
 
 
-def test_ll_registration_failure_falls_back_before_post(backend):
+def test_ll_registration_failure_aborts_before_post(backend):
     buf = backend.buffer
     buf._use_ll = True
     buf._fallback_bytes = 3 << 20
@@ -774,12 +774,12 @@ def test_ll_registration_failure_falls_back_before_post(backend):
         raise RuntimeError("device registration unavailable")
 
     backend.ext._WaveWindow = unavailable
-    with pytest.warns(RuntimeWarning, match="registration unavailable"):
+    with pytest.raises(RuntimeError, match="failed collectively.*recreate"):
         buf._bind_window()
     assert calls == [(4096, 2 << 20)]
-    assert not buf.uses_ll
-    assert buf._registered is None and buf._fallback_bytes == 0
-    assert (buf._ll_heap_offset, buf._mte_symm_bytes) == (2 << 20, 3 << 20)
+    assert buf.uses_ll
+    assert buf._registered is None and buf._fallback_bytes == 3 << 20
+    assert (buf._ll_heap_offset, buf._mte_symm_bytes) == (0, 2 << 20)
 
 
 @pytest.mark.parametrize("ep", [4, 8])

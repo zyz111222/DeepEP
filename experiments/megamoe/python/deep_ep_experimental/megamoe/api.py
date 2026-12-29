@@ -12,6 +12,7 @@ import math
 import numbers
 import os
 import threading
+import weakref
 from typing import TYPE_CHECKING, NamedTuple
 
 from deep_ep._runtime import Runtime, integer, warn_unclosed
@@ -65,6 +66,46 @@ def _matching_hccl(dist, group):
     if pg is None or dist.get_backend(pg) != "hccl" or pg.rank() != group.rank() or pg.size() != group.size():
         return None
     return pg
+
+
+def _workspace_peers(view):
+    peers = getattr(view, "_workspace_peers", None)
+    if peers is None:
+        peers = weakref.WeakSet((view,))
+        view._workspace_peers = peers
+    return tuple(peers)
+
+
+def _publish_workspace(peers, workspace):
+    peers = tuple(peers)
+    shared = weakref.WeakSet(peers)
+    for view in peers:
+        view._workspace_peers = shared
+        view._shared_workspace = workspace
+
+
+def _grow_workspace(view, needed):
+    """Grow one serial workspace and invalidate plans that point at the old tensor."""
+    import torch
+
+    peers = _workspace_peers(view)
+    current = max((p._shared_workspace.numel() for p in peers if p._shared_workspace is not None), default=0)
+    if current >= needed:
+        return next(
+            (
+                p._shared_workspace
+                for p in peers
+                if p._shared_workspace is not None and p._shared_workspace.numel() >= needed
+            ),
+            None,
+        )
+    if any(p._graph_plans or p._retained_plan_keys for p in peers):
+        return None
+    workspace = torch.empty((needed,), dtype=torch.uint8, device=view._device)
+    for peer in peers:
+        peer._drop_workspace_plans(peer._shared_workspace)
+    _publish_workspace(peers, workspace)
+    return workspace
 
 
 class _MegaRuntime(Runtime):
@@ -138,6 +179,8 @@ class SymmBuffer:
     _ll_view = False
     _ll_heap_offset = 0
     _wave_rows = 0
+    _workspace_size = 0
+    _workspace_peers = None
 
     @staticmethod
     def mixed_ll(
@@ -645,6 +688,7 @@ class SymmBuffer:
                         self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
                         if base is not None:
                             base._shared_workspace = self._shared_workspace
+                self._workspace_size = ws_bytes
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
@@ -657,6 +701,15 @@ class SymmBuffer:
             return
         if base is not None:
             self._runtime = base._runtime
+            peers = _workspace_peers(base) + (self,)
+            needed = max(getattr(base, "_workspace_size", 0), self._workspace_size)
+            if needed:
+                workspace = _grow_workspace(base, needed)
+                if workspace is None:
+                    raise RuntimeError("Cannot grow a shared workspace while a captured or retained plan is alive")
+                _publish_workspace(peers, workspace)
+                base._workspace_size = needed
+                self._workspace_size = needed
             if use_ll:
                 offset = base._ll_heap_end
                 self._ll_heap_offset = offset
@@ -680,7 +733,18 @@ class SymmBuffer:
         if bf16:
             self._runtime.barrier()
 
-    def _ll_streams(self, compatible, routed, shared, packed, capturing, *, legacy=False):
+    def _ll_streams(
+        self,
+        compatible,
+        routed,
+        shared,
+        packed,
+        capturing,
+        *,
+        legacy=False,
+        prepared_panels=None,
+        prepacked=False,
+    ):
         """Select the wire protocol once under the buffer lock, before plan lookup."""
         from .ll_weights import streams
 
@@ -689,14 +753,16 @@ class SymmBuffer:
         if self._agreed_ll is True:
             if not compatible:
                 raise ValueError("LL inputs or epilogue changed; call prepare collectively before switching")
-            return streams(self, routed, shared, packed, capturing)
-        if capturing:
+            return prepared_panels if prepared_panels is not None else streams(self, routed, shared, packed, capturing)
+        if capturing and prepared_panels is None:
             raise RuntimeError("Warm up LL selection before graph capture")
 
         # Conversion can reject a rank's FP4 exponents. Do not let any rank
         # publish LL tickets until all have successfully prepared their weights.
         panels = error = None
-        if compatible:
+        if prepared_panels is not None:
+            panels = prepared_panels
+        elif compatible:
             try:
                 panels = streams(self, routed, shared, packed, False)
             except Exception as exc:
@@ -704,7 +770,7 @@ class SymmBuffer:
                     error = f"{type(exc).__name__}: {exc}"
         elif not self._fallback_bytes:
             error = "LL requires registered inputs, contiguous W4 weights, SwiGLU and no replay or RMSNorm"
-        local = (panels is not None, error, legacy)
+        local = (panels is not None, error, legacy, prepacked) if prepacked else (panels is not None, error, legacy)
         if isinstance(self.group, StoreGroup):
             choices = self.group.all_gather(local, "LL forward capabilities")
         else:
@@ -712,12 +778,17 @@ class SymmBuffer:
 
             choices = [None] * self.group.size()
             dist.all_gather_object(choices, local, group=self.group)
-        failures = [f"rank={rank}: {reason}" for rank, (_, reason, _) in enumerate(choices) if reason]
+        def packed_flag(value):
+            return bool(value[3]) if len(value) >= 4 else False
+
+        if any(packed_flag(value) != prepacked for value in choices):
+            raise ValueError("LL warmup: ranks disagree on pre-converted weight layout")
+        failures = [f"rank={rank}: {reason}" for rank, (_, reason, *_) in enumerate(choices) if reason]
         if failures:
             raise ValueError("LL warmup failed: " + "; ".join(failures))
-        if any(needs_legacy != legacy for _, _, needs_legacy in choices):
+        if any(value[2] != legacy for value in choices):
             raise ValueError("All ranks must agree on the A8W4 legacy layout before LL fallback")
-        self._agreed_ll = all(ready for ready, _, _ in choices)
+        self._agreed_ll = all(value[0] for value in choices)
         if not self._agreed_ll:
             return None
         return panels
@@ -808,20 +879,9 @@ class SymmBuffer:
                         comm_name = ""
                 target = phase("register", register)
             except ValueError as exc:
-                # Registration is still local. All ranks saw the same failure
-                # before posting a single channel. Later failures must abort.
-                if not self._fallback_bytes:
-                    raise
                 if lane is not None:
                     lane.close()
-                import warnings
-
-                warnings.warn(f"LL registration unavailable, using ordinary Wave: {exc}", RuntimeWarning)
-                self._use_ll = False
-                self._ll_heap_offset = self._mte_symm_bytes
-                self._mte_symm_bytes = self._fallback_bytes
-                self._fallback_bytes = 0
-                return
+                raise RuntimeError("LL registration failed collectively; recreate the SymmBuffer before retrying") from exc
             phase("post", post)
             x, sf, wire, channels = phase("finish", finish)
         except BaseException:
@@ -1024,9 +1084,12 @@ class SymmBuffer:
                     )
                 )
                 if needed_shared_ws > 0 and (workspace_hint is None or workspace_hint.numel() < needed_shared_ws):
-                    import torch
+                    workspace_hint = _grow_workspace(self, needed_shared_ws)
+                    if workspace_hint is None:
+                        import torch
 
-                    workspace_hint = torch.empty((needed_shared_ws,), dtype=torch.uint8, device=self._device)
+                        workspace_hint = torch.empty((needed_shared_ws,), dtype=torch.uint8, device=self._device)
+                    self._workspace_size = max(self._workspace_size, needed_shared_ws)
             if workspace_hint is None and previous is not None and self._plan_key not in self._retained_plan_keys:
                 workspace_hint = previous.workspace_tensor
             runtime = self._runtime
@@ -1232,6 +1295,20 @@ class SymmBuffer:
                     del self._plans_by_key[k]
             self._graph_plans[id(self._plan)] = self._plan
             self._retained_plan_keys.add(self._plan_key)
+
+    def _drop_workspace_plans(self, workspace, keep=None):
+        """Drop cached plans that still point at a workspace being replaced."""
+        if workspace is None:
+            return
+        if self._shared_workspace is workspace:
+            self._shared_workspace = None
+        if self._fallback_workspace is workspace:
+            self._fallback_workspace = None
+        for key, plan in list(self._plans_by_key.items()):
+            if plan is not keep and getattr(plan, "workspace_tensor", None) is workspace:
+                del self._plans_by_key[key]
+        if self._plan is not keep and getattr(self._plan, "workspace_tensor", None) is workspace:
+            self._plan = self._plan_bs = self._plan_key = None
 
     def enable_compute_replay(self):
         """Replay local expert compute using a priming forward's dispatch data."""
@@ -1637,11 +1714,24 @@ class _NativeGateUpPair(_NativeNDPair):
 class _LLWeightPair(tuple):
     """Pre-converted per-expert LL panel projection (no private cache copy; safe for in-place EPLB)."""
 
-    def __new__(cls, pair, *, packed: bool | None, shared: bool, is_gmm1: bool):
+    def __new__(
+        cls,
+        pair,
+        *,
+        packed: bool | None,
+        shared: bool,
+        is_gmm1: bool,
+        original_hidden: int,
+        original_intermediate: int,
+        original_experts: int,
+    ):
         value = super().__new__(cls, pair)
         value.packed = packed
         value.shared = shared
         value.is_gmm1 = is_gmm1
+        value.original_hidden = original_hidden
+        value.original_intermediate = original_intermediate
+        value.original_experts = original_experts
         return value
 
 
@@ -1763,11 +1853,30 @@ def transform_weights_for_mega_moe(
                 scale = torch_npu.npu_format_cast(scale.view(torch.uint8), 2).view(torch.float8_e8m0fnu)
             norm.append((weight, scale.contiguous()))
         packed = layout == "a4w4_ll"
+        original_hidden = int(norm[0][0].shape[-1] * (1 if shared else 2))
+        original_intermediate = int(norm[1][0].shape[-1] * (1 if shared else 2))
+        original_experts = int(norm[0][0].shape[0])
         u_pair, v_pair = transform_raw_nd_to_ll(norm[0], norm[1], packed=packed, shared=shared)
         tag_packed = None if shared else packed
         return (
-            _LLWeightPair(u_pair, packed=tag_packed, shared=shared, is_gmm1=True),
-            _LLWeightPair(v_pair, packed=tag_packed, shared=shared, is_gmm1=False),
+            _LLWeightPair(
+                u_pair,
+                packed=tag_packed,
+                shared=shared,
+                is_gmm1=True,
+                original_hidden=original_hidden,
+                original_intermediate=original_intermediate,
+                original_experts=original_experts,
+            ),
+            _LLWeightPair(
+                v_pair,
+                packed=tag_packed,
+                shared=shared,
+                is_gmm1=False,
+                original_hidden=original_hidden,
+                original_intermediate=original_intermediate,
+                original_experts=original_experts,
+            ),
         )
     if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
         raise ValueError(
@@ -2039,6 +2148,21 @@ def _run(
             raise ValueError(
                 "Pre-converted LL weights require an LL-enabled SymmBuffer without Wave fallback epilogues"
             )
+        expected_local_experts = b.num_experts // b.group.size()
+        if any(
+            pair.original_hidden != b.hidden
+            or pair.original_intermediate != b.intermediate_hidden
+            or pair.original_experts != expected_local_experts
+            for pair in (l1_weights, l2_weights)
+        ):
+            raise ValueError("Pre-converted LL routed weights retain different original dimensions")
+        if shared_l1_weights is not None and any(
+            pair.original_hidden != b.hidden
+            or pair.original_intermediate != b.intermediate_hidden
+            or pair.original_experts != b.num_shared_experts
+            for pair in (shared_l1_weights, shared_l2_weights)
+        ):
+            raise ValueError("Pre-converted LL shared weights retain different original dimensions")
     elif isinstance(shared_l1_weights, _LLWeightPair) or isinstance(shared_l2_weights, _LLWeightPair):
         raise ValueError("Pre-converted LL shared weights require pre-converted LL routed weights")
     if native_a4 and not prepacked_ll:
@@ -2302,8 +2426,19 @@ def _run(
                 if prepacked_ll:
                     if not compatible or urma:
                         raise ValueError("Pre-converted LL weights require registered LL inputs and no fallback")
-                    b._agreed_ll = True
-                    panels = ((w1, w2, s1, s2), shared)
+                    prepared_panels = ((w1, w2, s1, s2), shared)
+                    panels = b._ll_streams(
+                        compatible,
+                        (w1, w2, s1, s2),
+                        shared,
+                        native_a4,
+                        capturing,
+                        legacy=legacy,
+                        prepared_panels=prepared_panels,
+                        prepacked=True,
+                    )
+                    if panels is None:
+                        raise ValueError("Pre-converted LL weights require collective LL agreement")
                 else:
                     panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
                     if panels is None:
